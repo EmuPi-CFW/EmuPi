@@ -674,7 +674,14 @@ def main():
             app = App(args)
         except pygame.error as e:
             # Fall back to SDL's default driver selection (e.g. when testing on a desktop).
-            dlog("display init failed (%s); retrying with default driver" % e)
+            dlog("display init failed (%s)" % e)
+            if os.environ.get("EMUPI_NO_FALLBACK"):
+                # On the device the only usable driver is kmsdrm. Falling back to SDL's
+                # default picks "offscreen" (draws nothing = grey screen). Exit non-zero
+                # so emupi-session waits for the display and starts us again.
+                dlog("EMUPI_NO_FALLBACK set: exiting so the session can retry")
+                sys.exit(3)
+            dlog("retrying with default driver")
             os.environ.pop("SDL_VIDEODRIVER", None)
             pygame.display.quit()
             app = App(args)

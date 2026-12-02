@@ -1,0 +1,4 @@
+# Make sure the emupi user can open the display/GPU/input nodes the moment they appear.
+SUBSYSTEM=="drm", KERNEL=="card[0-9]*",    GROUP="video",  MODE="0660"
+SUBSYSTEM=="drm", KERNEL=="renderD[0-9]*", GROUP="render", MODE="0660"
+SUBSYSTEM=="input", KERNEL=="event[0-9]*", GROUP="input",  MODE="0660"
