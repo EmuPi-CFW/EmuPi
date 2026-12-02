@@ -99,7 +99,7 @@ jobs:
           VIDEO_MODE: ${{ github.event.inputs.video_mode || '1280x720@60' }}
           EMUPI_DEBUG_LOGS: ${{ github.event.inputs.debug_logs || '1' }}
           COMPRESS: "1"
-        run: sudo -E ./build.sh
+        run: sudo -E bash ./build.sh
 
       - name: Checksum
         run: |
