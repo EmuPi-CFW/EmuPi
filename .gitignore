@@ -424,3 +424,12 @@ FodyWeavers.xsd
 
 # Official VS Code C# Dev Kit Extension exclusion
 #*.lscache
+
+# EmuPi: the Visual Studio template above ignores **/[Bb]in/*, which hid rootfs/opt/emupi/bin
+!rootfs/opt/emupi/bin/
+!rootfs/opt/emupi/bin/*
+
+# build output
+/out/
+/work/
+/cache/

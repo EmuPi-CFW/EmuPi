@@ -1,0 +1,44 @@
+#!/bin/bash
+# Light early-boot heartbeat (low CPU: a Pi Zero is slow). Every 2 s for 10 min:
+# uptime, throttle flags, load, active shutdown targets; every 10th line adds
+# volts/temp/DRM state. Each line is synced, so the LAST line = last moment alive.
+LOGDIR=/boot/firmware/emupi-logs
+F="$LOGDIR/heartbeat.log"
+mkdir -p "$LOGDIR"
+echo "=== heartbeat v2 start $(date) ===" >> "$F"
+drm_seen=0
+for i in $(seq 1 300); do
+    read -r up _ < /proc/uptime
+    read -r load _ < /proc/loadavg
+    thr=$(vcgencmd get_throttled 2>&1); thr=${thr#*=}
+    line="up=$up throttled=$thr load=$load"
+    if (( i % 10 == 1 )); then
+        line="$line temp=$(vcgencmd measure_temp 2>&1) down=[$(systemctl is-active poweroff.target reboot.target halt.target 2>/dev/null | tr '\n' ' ')]"
+        # Why is the frontend not up yet? State of the unit, queued jobs, who holds tty1.
+        {
+            echo "--- up=$up emupi.service:"
+            systemctl show emupi.service -p ActiveState -p SubState -p Result -p ExecMainStatus -p NRestarts 2>&1 | tr '\n' ' '
+            echo; echo "jobs: $(systemctl list-jobs --no-pager 2>&1 | tr '\n' ';')"
+            echo "tty1: $(fuser -v /dev/tty1 2>&1 | tr '\n' ' ')"
+        } >> "$LOGDIR/emupi-state.log" 2>&1
+        sync -f "$LOGDIR/emupi-state.log" 2>/dev/null || true
+    fi
+    if [ -d /sys/class/drm ]; then
+        st=""
+        for c in /sys/class/drm/card*-*; do [ -e "$c/status" ] && st="$st $(basename $c)=$(cat $c/status)"; done
+        [ -n "$st" ] && line="$line drm:$st"
+        if [ $drm_seen -eq 0 ] && [ -n "$st" ]; then
+            drm_seen=1
+            line="$line  <<< DRM connectors appeared"
+            { echo "--- dmesg (vc4/drm/hdmi) at up=$up ---"; dmesg | grep -iE 'vc4|drm|hdmi|edid|fb|simpledrm' | tail -40; } >> "$LOGDIR/display.log" 2>&1
+        fi
+    fi
+    echo "$line" >> "$F"
+    sync -f "$F" 2>/dev/null || sync
+    # one full snapshot, niced, ~100 s in (the normal diag service may never run if boot stalls)
+    if [ $i -eq 50 ]; then nice -n 19 /opt/emupi/bin/emupi-diag t100 >/dev/null 2>&1 & fi
+    # always keep the newest kernel messages
+    if (( i % 15 == 0 )); then dmesg | tail -80 > "$LOGDIR/dmesg-live.txt"; sync -f "$LOGDIR/dmesg-live.txt" 2>/dev/null; fi
+    sleep 2
+done
+exit 0

@@ -1,0 +1,17 @@
+#!/bin/bash
+# Runs when the system begins to shut down (ExecStop). Records why.
+/opt/emupi/bin/emupi-log shutdown "system is going down; jobs: $(systemctl list-jobs --no-pager 2>/dev/null | tr '\n' ';')"
+mkdir -p /boot/firmware/emupi-logs
+{
+  date
+  echo "--- who/what requested it (logind + systemd messages) ---"
+  journalctl -b --no-pager -n 300 2>&1 | grep -iE 'power|shutdown|halt|reboot|poweroff|SIGTERM|SIGINT|SIGRTMIN|logind|Stopping|emupi|kill|oom|under-?voltage|thermal' | tail -120
+  echo "--- full tail ---"
+  journalctl -b --no-pager -n 250 2>&1
+  echo "--- processes ---"
+  ps -eo pid,ppid,user,etime,args --forest 2>&1 | head -80
+  echo "--- throttled ---"
+  vcgencmd get_throttled 2>&1
+} > /boot/firmware/emupi-logs/last-shutdown.txt 2>&1
+sync
+exit 0

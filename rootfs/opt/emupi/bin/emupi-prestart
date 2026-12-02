@@ -1,0 +1,14 @@
+#!/bin/bash
+# Runs as root before emupi-session (ExecStartPre). Writes one diagnostic line to the
+# boot partition. This used to be an inline `bash -c '...'` in the unit file, where the
+# nested quotes/$() had to survive systemd's own quoting rules. It must never fail.
+LOGDIR=/boot/firmware/emupi-logs
+mkdir -p "$LOGDIR" 2>/dev/null
+read -r up _ < /proc/uptime
+tty1=missing; [ -c /dev/tty1 ] && tty1=present
+usr=$(getent passwd emupi || echo missing)
+drm=$(ls /dev/dri 2>/dev/null | tr '\n' ',')
+holders=$(fuser -v /dev/tty1 2>&1 | tr '\n' ' ')
+echo "uptime=$up tty1=$tty1 user=$usr drm=$drm tty1-holders=[$holders]" >> "$LOGDIR/service-startup.txt" 2>/dev/null
+sync -f "$LOGDIR/service-startup.txt" 2>/dev/null || true
+exit 0

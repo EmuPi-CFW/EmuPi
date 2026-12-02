@@ -1,0 +1,50 @@
+#!/bin/bash
+# Dumps a full system snapshot to /boot/firmware/emupi-logs/diag-<stage>.txt
+# Usage: emupi-diag <stage>
+LOGDIR=/boot/firmware/emupi-logs
+stage="${1:-snap}"
+mkdir -p "$LOGDIR" 2>/dev/null
+OUT="$LOGDIR/diag-$stage.txt"
+sec() { printf '\n===== %s =====\n' "$*"; }
+{
+  echo "EmuPi diag '$stage' at uptime $(cut -d' ' -f1 /proc/uptime)s  $(date 2>&1)"
+  sec release;       cat /etc/emupi-release /etc/os-release 2>&1 | head -20
+  sec cmdline;       cat /proc/cmdline
+  sec config.txt;    cat /boot/firmware/config.txt 2>&1
+  sec "failed units"; systemctl --failed --no-pager 2>&1
+  sec "unit status"; systemctl status emupi.service emupi-firstboot.service --no-pager -l 2>&1 | head -80
+  sec "pending jobs"; systemctl list-jobs --no-pager 2>&1
+  sec "shutdown/poweroff state"; systemctl is-active shutdown.target poweroff.target halt.target reboot.target 2>&1
+  sec "user";        id emupi 2>&1; getent passwd emupi 2>&1; getent group video render input audio 2>&1
+  sec "loginctl";    loginctl list-sessions --no-pager 2>&1; loginctl seat-status seat0 --no-pager 2>&1 | head -30
+  sec "runtime dirs"; ls -ld /run/emupi /run/user/1000 2>&1; ls -l /run/emupi 2>&1
+  sec "dri / fb";    ls -l /dev/dri /dev/fb* /dev/tty1 2>&1
+  sec "drm connectors"; for c in /sys/class/drm/card*-*; do echo "$c: $(cat $c/status 2>&1) / $(cat $c/modes 2>&1 | head -3 | tr '\n' ' ')"; done
+  sec "input";       ls -l /dev/input 2>&1; cat /proc/bus/input/devices 2>&1 | grep -E '^(N:|H:)' 
+  sec "mounts";      findmnt -o TARGET,SOURCE,FSTYPE,OPTIONS 2>&1 | grep -vE 'cgroup|proc|sysfs|devpts|mqueue|debugfs|tracefs|configfs|securityfs|bpf|fusectl'
+  sec "lsblk";       lsblk -o NAME,SIZE,FSTYPE,LABEL,MOUNTPOINT 2>&1
+  sec "roms";        ls -la /mnt/roms /mnt/roms/nes /mnt/roms/gba 2>&1 | head -60
+  sec "cores";       find /usr/lib /mnt/roms/cores -name '*_libretro.so' 2>/dev/null
+  sec "throttle/power"; vcgencmd get_throttled 2>&1; vcgencmd measure_temp 2>&1; vcgencmd measure_volts 2>&1
+  sec "memory";      free -m; cat /proc/loadavg
+  sec "kernel modules"; lsmod 2>&1 | head -40
+  sec "launcher log"; cat /tmp/emupi-launcher.log 2>&1 | tail -80
+  sec "retroarch log"; tail -60 /tmp/emupi-retroarch.log 2>&1
+  sec "session log"; tail -120 /boot/firmware/emupi-logs/session.log 2>&1
+  sec "python/pygame/sdl"
+  sudo -u emupi env SDL_VIDEODRIVER=kmsdrm timeout 20 python3 - <<'PY' 2>&1
+import os, sys
+try:
+    import pygame
+    print("pygame", pygame.version.ver, "SDL", pygame.version.SDL)
+    pygame.display.init()
+    print("video driver:", pygame.display.get_driver())
+    print("desktop sizes:", pygame.display.get_desktop_sizes())
+except Exception as e:
+    print("pygame/kmsdrm test FAILED:", repr(e))
+PY
+  sec "dmesg (last 200)"; dmesg 2>&1 | tail -200
+  sec "journal -b (last 400)"; journalctl -b --no-pager -n 400 2>&1
+} > "$OUT" 2>&1
+sync
+exit 0

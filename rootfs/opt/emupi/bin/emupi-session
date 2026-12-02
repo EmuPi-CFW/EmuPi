@@ -1,0 +1,112 @@
+#!/bin/bash
+# EmuPi OS session loop: launcher -> (RetroArch) -> launcher ...
+# Every step is logged to /boot/firmware/emupi-logs/ (readable from a PC).
+export HOME=/home/emupi
+export XDG_RUNTIME_DIR="/run/user/$(id -u)"
+[ -d "$XDG_RUNTIME_DIR" ] || export XDG_RUNTIME_DIR=/run/emupi
+export PYGAME_HIDE_SUPPORT_PROMPT=1
+export SDL_NOMOUSE=1
+
+LOGDIR=/boot/firmware/emupi-logs
+SLOG="$LOGDIR/session.log"
+LLOG=/tmp/emupi-launcher.log
+CMD=/run/emupi/cmd
+ROMS=/mnt/roms
+RA_CFG="$HOME/.config/retroarch/retroarch.cfg"
+LOG=/opt/emupi/bin/emupi-log
+
+slog() { $LOG session "$*"; printf "%s %s\n" "$(date +%T)" "$*" >> "$SLOG" 2>/dev/null; sync -f "$SLOG" 2>/dev/null; }
+tty_msg() { printf '\033[2J\033[H%s\n' "$*" > /dev/tty1 2>/dev/null; }
+
+mkdir -p "$LOGDIR" 2>/dev/null
+slog "=== session start: uid=$(id -u) groups=$(id -Gn | tr ' ' ',') tty=$(tty 2>&1) XDG=$XDG_RUNTIME_DIR"
+slog "dri: $(ls /dev/dri 2>&1 | tr '\n' ' ')  roms mounted: $(mountpoint -q $ROMS && echo yes || echo NO)"
+mkdir -p "$ROMS"/{nes,gba,saves,states,cores} 2>/dev/null || true
+
+# --- Wait for the display ------------------------------------------------------------
+# On a Pi Zero the vc4 DRM driver binds ~55 s after power-on, and udev then needs a while
+# longer to give /dev/dri/card0 its video-group permissions. Starting the launcher before
+# that made SDL's kmsdrm driver fail, and the launcher fell back to an invisible
+# "offscreen" driver (= grey screen forever). So wait until card0 is usable by THIS user.
+wait_for_display() {
+    local limit=${1:-240} i=0
+    while [ $i -lt $limit ]; do
+        if [ -c /dev/dri/card0 ] && [ -r /dev/dri/card0 ] && [ -w /dev/dri/card0 ] \
+           && grep -qs '^connected' /sys/class/drm/card*-HDMI-A-*/status; then
+            return 0
+        fi
+        # make sure the console isn't just a blank screen while we wait
+        [ $i -eq 5 ] && tty_msg "EmuPi OS is starting... (waiting for display)"
+        sleep 1; i=$((i+1))
+    done
+    return 1
+}
+if wait_for_display 240; then
+    slog "display ready after waiting: $(ls -l /dev/dri/card0 2>&1)"
+else
+    slog "display NOT ready after 240 s: $(ls -l /dev/dri 2>&1 | tr '\n' ' ')  (will try anyway)"
+fi
+
+# Route sound to a USB audio device if present, otherwise HDMI.
+pick_audio() {
+    local id
+    id=$(aplay -l 2>/dev/null | sed -n 's/^card [0-9]*: \([^ ]*\) \[.*USB.*/\1/Ip' | head -n1)
+    [ -n "$id" ] || id=$(aplay -l 2>/dev/null | sed -n 's/^card [0-9]*: \(vc4hdmi[^ ]*\) .*/\1/p' | head -n1)
+    if [ -n "$id" ]; then
+        printf 'pcm.!default { type plug; slave.pcm "hw:CARD=%s,DEV=0" }\nctl.!default { type hw; card %s }\n' "$id" "$id" > "$HOME/.asoundrc"
+    fi
+}
+
+# Video drivers to try, in order. kmsdrm is the real one; the others only help on
+# a desktop. Override with SDL_VIDEODRIVER=... in /etc/default/emupi.
+[ -f /etc/default/emupi ] && . /etc/default/emupi
+DRIVERS=${SDL_VIDEODRIVER:-"kmsdrm"}
+fails=0
+first_ok_logged=0
+
+while true; do
+    wait_for_display 60 || true
+    pick_audio
+    rm -f "$CMD"
+    started=$(date +%s)
+    slog "starting launcher (SDL_VIDEODRIVER=$DRIVERS, consecutive failures=$fails)"
+    printf '%s attempt=%s driver=%s\n' "$(date -Is)" "$((fails+1))" "$DRIVERS" >> "$LOGDIR/launcher-attempts.log" 2>/dev/null
+    sync -f "$LOGDIR/launcher-attempts.log" 2>/dev/null || true
+    : > "$LLOG"
+    SDL_VIDEODRIVER="$DRIVERS" EMUPI_NO_FALLBACK=1 EMUPI_DEBUG=1 python3 -X faulthandler /opt/emupi/launcher/launcher.py --cmd-file "$CMD" >>"$LLOG" 2>&1
+    rc=$?
+    ran=$(( $(date +%s) - started ))
+    cp -f "$LLOG" "$LOGDIR/launcher.log" 2>/dev/null
+    slog "launcher exited rc=$rc after ${ran}s; cmd file: $( [ -s "$CMD" ] && head -n1 "$CMD" || echo '(none)')"
+
+    if [ $rc -ne 0 ] || [ ! -s "$CMD" ]; then
+        fails=$((fails+1))
+        slog "launcher FAILED (rc=$rc). last log lines: $(tail -n 8 "$LLOG" | tr '\n' '|')"
+        [ $fails -eq 1 ] && { sudo -n /opt/emupi/bin/emupi-diag launcher-failed & }
+        # Never power off or spin: show the error on the text console and back off.
+        tty_msg "EmuPi: the launcher failed to start (rc=$rc).
+Logs are on the SD card boot partition in emupi-logs/ (launcher.log, session.log, diag-*.txt).
+Last lines:
+$(tail -n 12 "$LLOG")
+
+Retrying... (attempt $fails)"
+        sleep $(( fails < 5 ? 5 : 20 ))
+        continue
+    fi
+    fails=0
+
+    mapfile -t L < "$CMD"
+    case "${L[0]}" in
+        launch)
+            slog "RetroArch: core=${L[1]} rom=${L[2]}"
+            retroarch --config "$RA_CFG" -v -L "${L[1]}" "${L[2]}" >/tmp/emupi-retroarch.log 2>&1
+            rc=$?
+            cp -f /tmp/emupi-retroarch.log "$LOGDIR/retroarch.log" 2>/dev/null
+            slog "RetroArch exited rc=$rc"
+            sleep 0.5
+            ;;
+        poweroff) slog "user chose Shut down"; /opt/emupi/bin/emupi-power poweroff "user selected Shut down in launcher"; sleep 60 ;;
+        reboot)   slog "user chose Restart";   /opt/emupi/bin/emupi-power reboot   "user selected Restart in launcher";   sleep 60 ;;
+        *)        slog "unknown command in cmd file: ${L[0]}"; sleep 2 ;;
+    esac
+done

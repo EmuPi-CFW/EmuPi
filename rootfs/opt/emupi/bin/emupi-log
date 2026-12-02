@@ -1,0 +1,13 @@
+#!/bin/bash
+# Usage: emupi-log <tag> <message...>
+# Appends a timestamped line to the boot-partition log (readable on any PC) and the
+# journal. Synced immediately so the line survives an abrupt power cut.
+LOGDIR=/boot/firmware/emupi-logs
+tag="${1:-emupi}"; shift
+msg="$*"
+up=$(cut -d' ' -f1 /proc/uptime 2>/dev/null)
+mkdir -p "$LOGDIR" 2>/dev/null
+printf '[%8ss] %-12s %s\n' "$up" "$tag" "$msg" >> "$LOGDIR/boot.log" 2>/dev/null
+sync -f "$LOGDIR/boot.log" 2>/dev/null || sync
+logger -t "emupi-$tag" -- "$msg" 2>/dev/null
+exit 0

@@ -1,0 +1,87 @@
+#!/bin/bash
+# Runs on every boot, early. Does one-time work guarded by markers.
+# Everything is logged; nothing in here is allowed to take the system down.
+set -u
+LOG=/opt/emupi/bin/emupi-log
+MARK=/var/lib/emupi/roms-expanded
+BOOT=/boot/firmware
+mkdir -p /var/lib/emupi
+trap '$LOG firstboot "exiting (rc=$?)"' EXIT
+$LOG firstboot "start; marker $( [ -e $MARK ] && echo present || echo absent )"
+
+# 1) SSH host keys (removed at build time so every card gets its own).
+# Only ed25519 (instant). `ssh-keygen -A` also makes a 3072-bit RSA key, which takes
+# minutes on a Pi Zero and blocked the whole boot.
+if [ ! -f /etc/ssh/ssh_host_ed25519_key ]; then
+    ssh-keygen -q -t ed25519 -N "" -f /etc/ssh/ssh_host_ed25519_key >/dev/null 2>&1
+    $LOG firstboot "ssh ed25519 host key generated rc=$?"
+fi
+
+# 2) Grow the EMUROMS (exFAT) partition to fill the SD card.
+#    exFAT can't be resized, so it is recreated -- but only if it holds no files.
+if [ ! -e "$MARK" ]; then
+    root_part=$(findmnt -no SOURCE /)
+    pk=$(lsblk -no pkname "$root_part" 2>/dev/null | head -n1)
+    disk="/dev/$pk"
+    p3=$(ls "${disk}p3" "${disk}3" 2>/dev/null | head -n1)
+    $LOG firstboot "root=$root_part disk=$disk p3=${p3:-none}"
+    if [ -n "$pk" ] && [ -n "$p3" ]; then
+        # Look at the partition WITHOUT touching systemd units: mount it read-only elsewhere.
+        tmp=$(mktemp -d)
+        nfiles=0
+        if ! findmnt -rn "$p3" >/dev/null 2>&1; then
+            if mount -t exfat -o ro "$p3" "$tmp" 2>/dev/null; then
+                nfiles=$(find "$tmp" -type f ! -name README.txt -print -quit | wc -l)
+                umount "$tmp"
+            else
+                $LOG firstboot "could not mount $p3 to inspect it"
+                nfiles=1   # unknown content: do NOT wipe it
+            fi
+        else
+            nfiles=$(find "$(findmnt -rn -o TARGET "$p3" | head -n1)" -type f ! -name README.txt -print -quit | wc -l)
+        fi
+        rmdir "$tmp" 2>/dev/null
+        $LOG firstboot "EMUROMS user files found: $nfiles"
+        if [ "$nfiles" -eq 0 ]; then
+            start=$(sfdisk -d "$disk" 2>/dev/null | sed -n "s|^${p3} *: *start= *\([0-9]*\),.*|\1|p")
+            if [ -n "$start" ]; then
+                systemctl stop mnt-roms.mount >/dev/null 2>&1
+                umount "$p3" >/dev/null 2>&1
+                echo "start=$start, type=7" | sfdisk --no-reread -N 3 "$disk" >/dev/null 2>&1
+                $LOG firstboot "sfdisk grow rc=$?"
+                partx -u "$disk" >/dev/null 2>&1
+                udevadm settle
+                mkfs.exfat -L EMUROMS "$p3" >/dev/null 2>&1
+                $LOG firstboot "mkfs.exfat rc=$?"
+                systemctl start mnt-roms.mount >/dev/null 2>&1
+                mkdir -p /mnt/roms/nes /mnt/roms/gba /mnt/roms/saves /mnt/roms/states /mnt/roms/cores 2>/dev/null
+            fi
+        fi
+        touch "$MARK"
+    fi
+fi
+
+# 3) Optional Wi-Fi setup from the boot partition (readable on Windows/macOS).
+WIFI="$BOOT/emupi-wifi.txt"
+if [ -f "$WIFI" ]; then
+    ssid=$(tr -d '\r' < "$WIFI" | sed -n 's/^SSID=//p' | head -n1)
+    pass=$(tr -d '\r' < "$WIFI" | sed -n 's/^PASS=//p' | head -n1)
+    country=$(tr -d '\r' < "$WIFI" | sed -n 's/^COUNTRY=//p' | head -n1)
+    if [ -n "$ssid" ]; then
+        [ -n "$country" ] && raspi-config nonint do_wifi_country "$country" 2>/dev/null
+        f=/etc/NetworkManager/system-connections/emupi-wifi.nmconnection
+        {
+            echo "[connection]"; echo "id=emupi-wifi"
+            echo "uuid=$(cat /proc/sys/kernel/random/uuid)"
+            echo "type=wifi"; echo "[wifi]"; echo "mode=infrastructure"; echo "ssid=$ssid"
+            echo "[wifi-security]"
+            if [ -n "$pass" ]; then echo "key-mgmt=wpa-psk"; echo "psk=$pass"; fi
+            echo "[ipv4]"; echo "method=auto"; echo "[ipv6]"; echo "method=auto"
+        } > "$f"
+        chmod 600 "$f"
+        mv "$WIFI" "$WIFI.applied"
+        sed -i 's/^PASS=.*/PASS=(removed)/' "$WIFI.applied"
+        $LOG firstboot "wifi profile written for $ssid"
+    fi
+fi
+exit 0
